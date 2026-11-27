@@ -29,9 +29,12 @@ function harness(flag: string | undefined = dir) {
 	const handlers = new Map<string, Handler[]>();
 	const tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }> = [];
 	const sent: string[] = [];
+	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
 	let active = ["read", "bash"];
 	const api = {
 		registerFlag: () => {},
+		registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
+			commands.set(name, command.handler),
 		getFlag: () => flag,
 		registerTool: (tool: never) => tools.push(tool),
 		on: (event: string, fn: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
@@ -69,7 +72,18 @@ function harness(flag: string | undefined = dir) {
 	const report = (status: string, summary = "s", next?: string) =>
 		tools.find((t) => t.name === AUTOPILOT_TOOL)?.execute("id", { status, summary, next });
 	const state = () => JSON.parse(readFileSync(join(dir, "state.json"), "utf8")) as AutopilotState;
-	return { emit, settle, report, state, sent, shutdown, sleeps, active: () => active };
+	const command = async (line: string, idle = true) => {
+		const notes: string[] = [];
+		await commands.get("autopilot")?.(line, {
+			...ctx,
+			cwd: dir,
+			isIdle: () => idle,
+			abort: vi.fn(),
+			ui: { notify: (text: string) => notes.push(text) },
+		});
+		return notes.join("\n");
+	};
+	return { emit, settle, report, state, sent, shutdown, sleeps, active: () => active, command };
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -236,5 +250,52 @@ describe("idle runs", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("/autopilot in a terminal session", () => {
+	let previousAgentDir: string | undefined;
+	beforeEach(() => {
+		previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(dir, "config", "agent");
+	});
+	afterEach(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
+
+	it("turns the session into a run with budgets, and pauses, resumes and stops it", async () => {
+		const h = harness("");
+		await h.emit("session_start");
+		expect(h.active()).not.toContain(AUTOPILOT_TOOL);
+
+		const started = await h.command("start Räume auf --hours 2 --turns 5 --parallel 3");
+		expect(started).toContain("Autopilot gestartet");
+		expect(h.sent[0]).toContain("Räume auf");
+		expect(h.active()).toContain(AUTOPILOT_TOOL);
+		const runDir = started.split("\n")[0].replace("Autopilot gestartet: ", "").trim();
+		expect(runDir.startsWith(join(dir, "config", "autopilot"))).toBe(true);
+		const definition = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+		expect(definition).toMatchObject({ goal: "Räume auf", maxMinutes: 120, maxTurns: 5, maxParallel: 3 });
+
+		await h.emit("tool_execution_end", { toolName: "bash" });
+		expect((await h.settle())?.continue).toBe(true);
+
+		await h.command("pause");
+		expect(await h.settle()).toBeUndefined();
+		expect(await h.command("status")).toContain("paused");
+		await h.command("resume");
+		expect(h.sent.at(-1)).toContain("Arbeite weiter");
+		await h.command("stop", true);
+		expect(JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")).status).toBe("stopped");
+		expect(await h.command("list")).toContain("Räume auf");
+	});
+
+	it("refuses a second run in the same session and an empty goal", async () => {
+		const h = harness("");
+		await h.emit("session_start");
+		expect(await h.command("start")).toContain("Bitte ein Ziel");
+		await h.command("start Erstes Ziel");
+		expect(await h.command("start Zweites Ziel")).toContain("läuft schon");
 	});
 });

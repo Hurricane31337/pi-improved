@@ -37,6 +37,7 @@ import { registerSessionContext } from "./context.ts";
 import { registerListProviders } from "./list-providers.ts";
 import { registerLoopBreaker } from "./loop-breaker.ts";
 import { registerScaleway } from "./providers/scaleway.ts";
+import { registerTeam } from "./team/team.ts";
 import { createEncodingEditTool, createEncodingReadTool, createEncodingWriteTool } from "./tools/file-tools.ts";
 import { createReadImageTool } from "./tools/image-tool.ts";
 import { registerToolSelection } from "./tools.ts";
@@ -77,4 +78,6 @@ export default function piImproved(pi: ExtensionAPI, ctx?: ExtensionContext) {
 	// After the tool selection: its session_start must have chosen the tools before
 	// the autopilot adds autopilot_update to them.
 	registerAutopilot(pi);
+	// Sub-agents and the team room; also after the tool selection, like the autopilot.
+	registerTeam(pi);
 }

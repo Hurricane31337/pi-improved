@@ -24,10 +24,12 @@
  * instead of waiting for a dialog nobody answers).
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { runContext } from "./run-context.ts";
+import { teamCost } from "./team/team.ts";
 
 export const AUTOPILOT_FLAG = "autopilot";
 export const AUTOPILOT_TOOL = "autopilot_update";
@@ -59,6 +61,15 @@ export interface AutopilotRun {
 	maxMinutes?: number;
 	maxTurns?: number;
 	maxCostUsd?: number;
+	/** How many sub-agents may run at once (team.ts). */
+	maxParallel?: number;
+}
+
+export interface AutopilotTask {
+	title: string;
+	status: "open" | "running" | "done" | "failed";
+	/** The sub-agent working on it, if any. */
+	agent?: string;
 }
 
 export interface AutopilotState {
@@ -75,6 +86,8 @@ export interface AutopilotState {
 	/** Active working time so far; paused time is not counted. */
 	activeMs: number;
 	summary?: string;
+	/** The model's task list, for the IDE (autopilot_update tasks). */
+	tasks?: AutopilotTask[];
 	next?: string;
 	restarts: number;
 }
@@ -149,7 +162,13 @@ export function kickoffPrompt(run: AutopilotRun): string {
 		run.goal.trim(),
 		"",
 		"Arbeitsweise:",
-		"- Plane in kleinen, überprüfbaren Schritten und arbeite sie nacheinander ab. Prüfe Ergebnisse (bauen, testen, lesen), statt sie anzunehmen.",
+		"- Plane in kleinen, überprüfbaren Schritten. Prüfe Ergebnisse (bauen, testen, lesen), statt sie anzunehmen.",
+		"- Große oder viele Aufgaben: Du bist die Leitung eines Teams. Zerlege das Ziel in Aufgaben, führe die Liste mit dem tasks-Feld von " +
+			`${AUTOPILOT_TOOL}, und delegiere jede größere Aufgabe mit subagent_start an einen Sub-Agenten (eigener Kontext, gleiche Werkzeuge). ` +
+			"Hole die Berichte mit subagent_wait ab, prüfe sie, und starte bei Bedarf einen weiteren Sub-Agenten für den Rest. So bleibt dein " +
+			"eigener Kontext klein, auch über viele Stunden.",
+		"- Sub-Agenten können parallel arbeiten (Recherche immer, Änderungen an getrennten Dateien). Sie sprechen sich über team_post/team_ask ab; " +
+			"beantworte ihre Fragen mit team_reply.",
 		`- Melde deinen Stand regelmäßig mit dem Werkzeug ${AUTOPILOT_TOOL} (status "working", eine kurze Zusammenfassung und den nächsten Schritt).`,
 		`- Ist das Ziel vollständig erreicht und geprüft, melde ${AUTOPILOT_TOOL} mit status "done".`,
 		`- Kommst du ohne eine Entscheidung oder Freigabe eines Menschen nicht weiter, melde status "blocked" und beschreibe genau, was gebraucht wird.`,
@@ -178,6 +197,24 @@ const updateSchema = Type.Object({
 	}),
 	summary: Type.String({ description: "What has been done so far, in one or two sentences." }),
 	next: Type.Optional(Type.String({ description: "The next step (working), or what a human must decide (blocked)." })),
+	tasks: Type.Optional(
+		Type.Array(
+			Type.Object({
+				title: Type.String(),
+				status: Type.Union([
+					Type.Literal("open"),
+					Type.Literal("running"),
+					Type.Literal("done"),
+					Type.Literal("failed"),
+				]),
+				agent: Type.Optional(Type.String({ description: "Sub-agent working on it" })),
+			}),
+			{
+				description:
+					"The whole task list (replaces the previous one). Keep it current when you plan, delegate and finish.",
+			},
+		),
+	),
 });
 
 export function registerAutopilot(
@@ -193,6 +230,12 @@ export function registerAutopilot(
 	let run: AutopilotRun | undefined;
 	let state: AutopilotState | undefined;
 	let toolCallsThisRun = 0;
+	/**
+	 * Started with --autopilot (the IDE's runner, or by hand): this process exists for the
+	 * run and exits when it is over. A run started with /autopilot start lives in someone's
+	 * terminal session, which must stay open.
+	 */
+	let headless = false;
 	let activeSince: number | undefined;
 
 	const save = (patch: Partial<AutopilotState>) => {
@@ -221,7 +264,7 @@ export function registerAutopilot(
 			if (readControl(watchedDir) === "stop") {
 				stopIdleWatch();
 				save({ status: "stopped", reason: "Stopped by the user." });
-				ctx.shutdown();
+				if (headless) ctx.shutdown();
 			}
 		}, IDLE_POLL_MS);
 		idleWatch.unref?.();
@@ -259,6 +302,7 @@ export function registerAutopilot(
 				summary: params.summary,
 				next: params.next,
 				reason: params.status === "blocked" ? params.next : undefined,
+				...(params.tasks ? { tasks: params.tasks } : {}),
 			});
 			const text =
 				params.status === "working"
@@ -272,8 +316,15 @@ export function registerAutopilot(
 
 	pi.on("session_start", async (_event, ctx) => {
 		const value = pi.getFlag(AUTOPILOT_FLAG);
-		if (typeof value !== "string" || !value.trim()) return;
+		if (typeof value !== "string" || !value.trim()) {
+			// pi activates extension tools by default: outside a run the tool must go.
+			const active = pi.getActiveTools();
+			if (active.includes(AUTOPILOT_TOOL)) pi.setActiveTools(active.filter((name) => name !== AUTOPILOT_TOOL));
+			return;
+		}
 		dir = value.trim();
+		runContext.dir = dir;
+		headless = true;
 		run = readRun(dir);
 		if (!run) {
 			ctx.ui.notify(`Autopilot: no valid run.json in ${dir}`, "error");
@@ -361,13 +412,16 @@ export function registerAutopilot(
 		// Only a completed run says anything about the model idling; an error run made no
 		// tool calls because the provider failed, and is counted separately below.
 		const idleRuns = event.outcome !== "completed" ? state.idleRuns : toolCallsThisRun === 0 ? state.idleRuns + 1 : 0;
-		save({ costUsd: sessionCost(ctx), idleRuns });
+		// The run's own spend plus its sub-agents' (team.ts keeps them in <run-dir>/team).
+		save({ costUsd: sessionCost(ctx) + teamCost(join(dir, "team")), idleRuns });
 
 		const finish = (status: AutopilotStatus, reason?: string) => {
 			markActive(false);
 			save({ status, reason });
-			if (FINAL_STATUSES.has(status)) ctx.shutdown();
-			else watchWhileIdle(ctx);
+			if (FINAL_STATUSES.has(status)) {
+				if (headless) ctx.shutdown();
+				else ctx.ui.notify(`Autopilot beendet: ${status}${reason ? ` (${reason})` : ""}`, "info");
+			} else watchWhileIdle(ctx);
 			return undefined;
 		};
 
@@ -417,4 +471,165 @@ export function registerAutopilot(
 		markActive(false);
 		save({});
 	});
+
+	// --- /autopilot: the same runs from a terminal ---------------------------------------
+
+	const describe = (runState: AutopilotState | undefined, runDef: AutopilotRun | undefined, runDir: string) => {
+		const lines = [
+			`Ziel: ${runDef?.goal ?? "?"}`,
+			`Status: ${runState?.status ?? "?"}${runState?.reason ? ` (${runState.reason})` : ""}`,
+		];
+		if (runState) {
+			lines.push(
+				`${runState.turns} Fortsetzungen, ${Math.round(runState.activeMs / 60_000)} min, $${runState.costUsd.toFixed(2)}`,
+			);
+			if (runState.summary) lines.push(`Stand: ${runState.summary}`);
+			if (runState.next) lines.push(`Nächster Schritt: ${runState.next}`);
+			for (const task of runState.tasks ?? []) {
+				const mark = { open: "[ ]", running: "[>]", done: "[x]", failed: "[!]" }[task.status];
+				lines.push(`  ${mark} ${task.title}${task.agent ? ` (${task.agent})` : ""}`);
+			}
+		}
+		lines.push(`Verzeichnis: ${runDir}`);
+		return lines.join("\n");
+	};
+
+	pi.registerCommand("autopilot", {
+		description:
+			"Autopilot: start <goal> [--hours N --turns N --cost N --parallel N] | status | pause | resume | stop | list",
+		handler: async (args, ctx) => {
+			const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+
+			if (sub === "list") {
+				const root = runsRoot();
+				let names: string[] = [];
+				try {
+					names = readdirSync(root).sort().reverse();
+				} catch {
+					// none yet
+				}
+				const lines = names.flatMap((name) => {
+					const runDef = readRun(join(root, name));
+					if (!runDef) return [];
+					const runState = readState(join(root, name));
+					return [
+						`${name}  ${(runState?.status ?? "starting").padEnd(9)}  ${runDef.goal.split("\n")[0].slice(0, 70)}`,
+					];
+				});
+				ctx.ui.notify(lines.length > 0 ? lines.join("\n") : `Keine Läufe in ${root}.`, "info");
+				return;
+			}
+
+			if (sub === "start") {
+				if (dir && state && !FINAL_STATUSES.has(state.status)) {
+					ctx.ui.notify("In dieser Sitzung läuft schon ein Autopilot-Lauf (/autopilot status).", "error");
+					return;
+				}
+				if (!ctx.isIdle()) {
+					ctx.ui.notify("Erst die laufende Antwort abwarten, dann starten.", "error");
+					return;
+				}
+				const options: Record<string, number> = {};
+				const goalWords: string[] = [];
+				for (let i = 0; i < rest.length; i++) {
+					const option = /^--(hours|turns|cost|parallel)$/.exec(rest[i]);
+					if (option && i + 1 < rest.length && Number(rest[i + 1]) > 0) options[option[1]] = Number(rest[++i]);
+					else goalWords.push(rest[i]);
+				}
+				const goal = goalWords.join(" ").trim();
+				if (!goal) {
+					ctx.ui.notify(
+						"Bitte ein Ziel angeben: /autopilot start <Ziel> [--hours N --turns N --cost N --parallel N]",
+						"error",
+					);
+					return;
+				}
+				const id = `${new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15)}-${Math.random().toString(16).slice(2, 8)}`;
+				const runDir = join(runsRoot(), id);
+				mkdirSync(runDir, { recursive: true });
+				const definition: AutopilotRun & { workingDir: string; createdAt: string } = {
+					goal,
+					workingDir: ctx.cwd,
+					createdAt: new Date().toISOString(),
+					...(options.hours ? { maxMinutes: Math.round(options.hours * 60) } : {}),
+					...(options.turns ? { maxTurns: Math.floor(options.turns) } : {}),
+					...(options.cost ? { maxCostUsd: options.cost } : {}),
+					...(options.parallel ? { maxParallel: Math.floor(options.parallel) } : {}),
+				};
+				writeJsonAtomic(join(runDir, "run.json"), definition);
+				writeJsonAtomic(join(runDir, "control.json"), { action: "run" });
+
+				dir = runDir;
+				runContext.dir = runDir;
+				run = definition;
+				const now = new Date().toISOString();
+				state = {
+					status: "running",
+					turns: 0,
+					idleRuns: 0,
+					errorRuns: 0,
+					costUsd: 0,
+					startedAt: now,
+					updatedAt: now,
+					activeMs: 0,
+					restarts: 0,
+				};
+				save({});
+				pi.setActiveTools([...new Set([...pi.getActiveTools(), AUTOPILOT_TOOL])]);
+				ctx.ui.notify(`Autopilot gestartet: ${runDir}\nMit /autopilot pause, resume, stop steuern.`, "info");
+				markActive(true);
+				pi.sendUserMessage(kickoffPrompt(definition));
+				return;
+			}
+
+			if (!dir || !run || !state) {
+				ctx.ui.notify(
+					"In dieser Sitzung läuft kein Autopilot. /autopilot start <Ziel> oder /autopilot list.",
+					"info",
+				);
+				return;
+			}
+			if (sub === "status") {
+				ctx.ui.notify(describe(state, run, dir), "info");
+				return;
+			}
+			if (sub === "pause") {
+				writeJsonAtomic(join(dir, "control.json"), { action: "pause" });
+				if (ctx.isIdle()) {
+					markActive(false);
+					save({ status: "paused", reason: "Paused by the user." });
+				}
+				ctx.ui.notify("Der Autopilot pausiert nach dem aktuellen Schritt.", "info");
+				return;
+			}
+			if (sub === "resume") {
+				writeJsonAtomic(join(dir, "control.json"), { action: "run" });
+				if (ctx.isIdle() && !FINAL_STATUSES.has(state.status)) {
+					pi.sendUserMessage(continuationPrompt(run, state));
+				}
+				ctx.ui.notify("Autopilot fortgesetzt.", "info");
+				return;
+			}
+			if (sub === "stop") {
+				writeJsonAtomic(join(dir, "control.json"), { action: "stop" });
+				if (ctx.isIdle()) {
+					markActive(false);
+					save({ status: "stopped", reason: "Stopped by the user." });
+				} else {
+					ctx.abort();
+				}
+				ctx.ui.notify("Autopilot gestoppt.", "info");
+				return;
+			}
+			ctx.ui.notify(`Unbekannt: ${sub}. start | status | pause | resume | stop | list`, "error");
+		},
+	});
+}
+
+/**
+ * Where runs live: <config-dir>/autopilot, next to the agent directory - the same place the
+ * Visual Studio host keeps its runs (AgentPaths.AutopilotDir), so /autopilot list shows both.
+ */
+function runsRoot(): string {
+	return join(dirname(getAgentDir()), "autopilot");
 }

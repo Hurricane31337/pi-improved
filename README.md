@@ -57,6 +57,50 @@ Visual Studio host's detached runner (`pi-IDE-Extensions/runner/`) supplies `--s
 IDE's attach pipe. By hand: `pi --autopilot <dir> --unattended <dir>/denied.jsonl` with a
 `run.json` in `<dir>`.
 
+## Sub-agents and the team room (`src/team/`)
+
+Long work does not fit one context window: refactoring ten large features in one session
+fills it after two, and every compaction after that loses detail. So any session (TUI, IDE
+chat, autopilot run) can be the **lead** of a team and delegate:
+
+| Tool | Who | What |
+|---|---|---|
+| `subagent_start` | lead | a sub-agent in the background: its own pi process and context, a self-contained task, optionally `readOnly` (no write/edit) |
+| `subagent_wait` | lead | until a sub-agent finishes or someone writes to the lead; returns the final reports (≤ 4000 chars each) and the messages |
+| `subagent_status`, `subagent_stop` | lead | the team at a glance; stop one |
+| `team_post` | everyone | information to one member or `*`, without waiting |
+| `team_ask` / `team_reply` | everyone | a question that waits for its answer / the answer |
+| `team_wait` | everyone | wait for the next message, e.g. further instructions |
+
+The lead's context grows by the reports, not by the work. Sub-agents run in parallel (default
+4, `--max-subagents` or a run's `maxParallel`) and coordinate through the room, like people in
+one office: post what they change, ask before touching shared files, wait for instructions.
+Messages for a busy member are injected before its next model call (`steer`); a member waiting
+in a tool gets them there instead.
+
+- **Same agent, same rules.** A sub-agent is started with the lead's own command line: the
+  same bundle, every `--extension` (pi-safeguards' sandbox and policy, MCP servers, this
+  extension), `--host`, `--kuerzel`, the lead's model and thinking level. It always runs
+  unattended (pi-safeguards' `--unattended`, only passed when pi-safeguards is loaded, since it
+  owns the flag); sub-agents cannot start sub-agents. pi's own `subagent` example was the model,
+  but it does not pass the parent's extensions, so its children would run without the sandbox.
+- **The room** (`room.ts`) is `<team>/messages/`, one file per message written via rename, so
+  parallel writers never interleave. `<team>/agents/<name>.json` (written by the lead) holds
+  each sub-agent's status, steps, cost and final report; `<team>/sessions/` their sessions.
+- **Where the team lives:** `<run-dir>/team` in an autopilot run (its cost counts against the
+  run's budget), else `<temp>/pi-team/<pid>-<id>`.
+- pi activates extension tools by default, so the lead-only tools are removed from members,
+  and `autopilot_update` from sessions that are no run.
+- `/subagents` shows the team in a terminal.
+
+## `/autopilot` in a terminal
+
+`/autopilot start <goal> [--hours N --turns N --cost N --parallel N]` turns the current
+session into a foreground run (in `<config-dir>/autopilot/<id>`, next to the IDE's runs);
+`/autopilot status | pause | resume | stop | list`. Attended: you are there, so pi-safeguards
+still asks. The session stays open when the run ends - only an `--autopilot` process (the
+IDE's runner) exits with its run.
+
 ## Design rule
 
 **Never reimplement a pi behaviour we only want to adjust.**
