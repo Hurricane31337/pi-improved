@@ -35,6 +35,8 @@ export const LEAD = "lead";
 
 export const LEAD_TOOLS = ["subagent_start", "subagent_wait", "subagent_status", "subagent_stop"] as const;
 export const MEMBER_TOOLS = ["team_post", "team_ask", "team_reply", "team_wait"] as const;
+/** Set in a sub-agent's environment (its name), so other extensions can tell a team member apart. */
+export const TEAM_MEMBER_ENV = "PI_TEAM_MEMBER";
 
 export const DEFAULT_MAX_PARALLEL = 4;
 const DEFAULT_WAIT_SECONDS = 600;
@@ -145,7 +147,12 @@ export function memberTask(task: string): string {
 }
 
 /** The sub-agent's system prompt addition: who it is, who else works, how to cooperate (the task is its first message). */
-export function memberPrompt(name: string, _task: string, others: Array<{ name: string; task: string }>): string {
+export function memberPrompt(
+	name: string,
+	_task: string,
+	others: Array<{ name: string; task: string }>,
+	options: { leadBuilds?: boolean } = {},
+): string {
 	const team =
 		others.length > 0
 			? others.map((o) => `- ${o.name}: ${o.task.split("\n")[0].slice(0, 160)}`).join("\n")
@@ -163,6 +170,11 @@ export function memberPrompt(name: string, _task: string, others: Array<{ name: 
 		`- Bei Unklarheiten frage mit team_ask nach (meist "${LEAD}") - die Antwort kommt zu dir zurück.`,
 		'- Nachrichten anderer erscheinen von selbst in deinem Kontext; eine Frage an dich ("wartet auf Antwort") beantwortest du mit team_reply.',
 		`- Sollst du nach getaner Arbeit auf weitere Anweisungen warten, nutze team_wait.`,
+		...(options.leadBuilds
+			? [
+					`- Bauen (vs_build) kann nur die Leitung - immer nur ein Build zur Zeit. Brauchst du einen Build, frage "${LEAD}" mit team_ask; die Antwort enthält das Ergebnis.`,
+				]
+			: []),
 		"- Du bist unbeaufsichtigt: Aktionen, die eine Freigabe bräuchten, werden abgelehnt. Suche einen anderen Weg.",
 		"- Deine letzte Antwort ist dein Abschlussbericht an die Leitung: was erledigt ist, welche Dateien geändert wurden, was offen ist. Kurz und konkret.",
 	].join("\n");
@@ -322,7 +334,8 @@ export function registerTeam(pi: ExtensionAPI, argv: readonly string[] = process
 			"servers as you, working on one self-contained task. Returns at once; collect results with subagent_wait. " +
 			"Use it to keep your own context small on long or many tasks: delegate each large task, keep only the reports. " +
 			"Several can run in parallel - give parallel writers disjoint files, or let them coordinate through the team " +
-			"tools. readOnly sub-agents cannot write or edit files (for research and review).",
+			"tools. readOnly sub-agents cannot write or edit files (for research and review). Sub-agents cannot run vs_build " +
+			"(one build at a time): they ask you with team_ask, and you build and answer with team_reply.",
 		parameters: Type.Object({
 			name: Type.String({ description: "Short unique name, letters/digits/-/_ (e.g. refactor-orders)" }),
 			task: Type.String({
@@ -347,7 +360,8 @@ export function registerTeam(pi: ExtensionAPI, argv: readonly string[] = process
 				.filter((c) => c.info.status === "running")
 				.map((c) => ({ name: c.info.name, task: c.info.task }));
 			const promptFile = join(dir, "agents", `${name}.prompt.md`);
-			writeFileSync(promptFile, memberPrompt(name, params.task, others), "utf8");
+			const leadBuilds = pi.getActiveTools().includes("vs_build");
+			writeFileSync(promptFile, memberPrompt(name, params.task, others, { leadBuilds }), "utf8");
 			const model = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
 			const args = childArgs({
 				parentArgv: argv,
@@ -371,7 +385,9 @@ export function registerTeam(pi: ExtensionAPI, argv: readonly string[] = process
 			};
 			const child = spawn(process.execPath, args, {
 				cwd: ctx.cwd,
-				env: process.env,
+				// PI_TEAM_MEMBER marks a sub-agent for other extensions: pi-vs_integration gives it
+				// no vs_build (one build at a time, through the lead).
+				env: { ...process.env, [TEAM_MEMBER_ENV]: name },
 				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
 			});
