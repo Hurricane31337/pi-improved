@@ -27,15 +27,57 @@ export const LIST_PROVIDERS_FLAG = "list-providers";
  * yet — that is precisely the list they pick from in order to configure one.
  */
 function providerIds(ctx: ExtensionContext): string[] {
-	return [...new Set(ctx.modelRegistry.getAll().map((model) => model.provider))].sort();
+	const ids = ctx.modelRegistry.getAll().map((model) => model.provider);
+	return [...new Set(ids)].filter((id) => id !== PLACEHOLDER_PROVIDER_ID).sort();
 }
 
-export function registerListProviders(pi: ExtensionAPI): void {
+/**
+ * A provider that exists only while `--list-providers` runs, so a machine with no
+ * provider configured yet still gets its list.
+ *
+ * Outside interactive mode pi exits with "No models available" when no model has a
+ * key - after the extensions are loaded but *before* session_start, the first hook
+ * that sees flag values. That is exactly the first-run case: the IDE asks for the
+ * list so the developer can configure their first provider, and got nothing. This
+ * one model has a literal key, so pi has a model, startup reaches session_start,
+ * and the placeholder is filtered out of the answer. It is never contacted: the
+ * process exits from session_start. Registered from the raw argv because
+ * pi.getFlag() still returns the default inside a factory.
+ */
+export const PLACEHOLDER_PROVIDER_ID = "pi-improved-list-providers";
+
+function registerPlaceholderProvider(pi: ExtensionAPI): void {
+	pi.registerProvider(PLACEHOLDER_PROVIDER_ID, {
+		name: "placeholder for --list-providers",
+		baseUrl: "http://127.0.0.1:9/v1",
+		apiKey: "unused",
+		api: "openai-completions",
+		models: [
+			{
+				id: "placeholder",
+				name: "placeholder",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1024,
+				maxTokens: 1,
+			},
+		],
+	} as Parameters<ExtensionAPI["registerProvider"]>[1]);
+}
+
+/** True when the command line asks for the provider list (`--list-providers`, `--list-providers=true`). */
+export function listProvidersRequested(argv: readonly string[]): boolean {
+	return argv.some((arg) => arg === `--${LIST_PROVIDERS_FLAG}` || arg === `--${LIST_PROVIDERS_FLAG}=true`);
+}
+
+export function registerListProviders(pi: ExtensionAPI, argv: readonly string[] = process.argv): void {
 	pi.registerFlag(LIST_PROVIDERS_FLAG, {
 		description: "Print the known provider ids as JSON and exit",
 		type: "boolean",
 		default: false,
 	});
+	if (listProvidersRequested(argv)) registerPlaceholderProvider(pi);
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!pi.getFlag(LIST_PROVIDERS_FLAG)) return;
