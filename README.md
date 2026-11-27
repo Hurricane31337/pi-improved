@@ -27,6 +27,36 @@ remove from it. It steps aside only for `--tools` with plain names, `--no-tools`
 applied the modifier to its own smaller default. The setting is read with `pi.getSettings()`; pi's
 modifier helpers are not exported, so their few lines are mirrored.
 
+## Autopilot (`--autopilot <run-dir>`, `src/autopilot.ts`)
+
+Keeps one session working on one goal for hours, without anyone typing "continue". Inert
+without the flag. The run directory holds one file per writer:
+
+| File | Written by | Content |
+|---|---|---|
+| `run.json` | whoever creates the run (the VS host, or you) | `{ goal, maxMinutes?, maxTurns?, maxCostUsd? }` |
+| `control.json` | the creator, any time | `{ action: "run" \| "pause" \| "stop" }` |
+| `state.json` | this extension only (write-then-rename) | status, turns, active time, cost, the model's last report |
+
+How it keeps going: pi's `agent_before_settle` hook is the last point where a run can request
+one more provider request. Each time the model stops, the autopilot appends a continuation
+message (goal, last report, budget left) and continues - unless the model reported `done` or
+`blocked` through the `autopilot_update` tool, `control.json` says pause or stop, a budget
+is used up, `STALL_LIMIT` (3) completed runs in a row made no tool call (`stalled`), or
+`ERROR_LIMIT` (3) runs in a row ended in a provider error (backing off 30 s × n in between;
+`failed`). `event.context.canContinue` is not consulted: it describes the session before the
+appended entry, and pi re-validates afterwards itself. Paused and blocked runs stay up and poll
+`control.json` for a stop; a prompt resumes them. `session_start` kicks a fresh run off with
+the goal, resumes a running one after a restart ("neu gestartet" + the last report), and shuts
+a finished one down again.
+
+Permissions are not the autopilot's business: an autopilot run is started with pi-safeguards'
+`--unattended`, so an "ask" is refused and logged rather than waiting on a dialog. The
+Visual Studio host's detached runner (`pi-IDE-Extensions/runner/`) supplies `--session-dir`,
+`--session-id`, `--autopilot` and `--unattended`, restarts pi after a crash, and serves the
+IDE's attach pipe. By hand: `pi --autopilot <dir> --unattended <dir>/denied.jsonl` with a
+`run.json` in `<dir>`.
+
 ## Design rule
 
 **Never reimplement a pi behaviour we only want to adjust.**

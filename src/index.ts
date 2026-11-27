@@ -32,6 +32,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerAutopilot } from "./autopilot.ts";
 import { registerSessionContext } from "./context.ts";
 import { registerListProviders } from "./list-providers.ts";
 import { registerLoopBreaker } from "./loop-breaker.ts";
@@ -73,4 +74,7 @@ export default function piImproved(pi: ExtensionAPI, ctx?: ExtensionContext) {
 
 	registerSessionContext(pi, { host, noProject });
 	registerToolSelection(pi, { noProject });
+	// After the tool selection: its session_start must have chosen the tools before
+	// the autopilot adds autopilot_update to them.
+	registerAutopilot(pi);
 }
