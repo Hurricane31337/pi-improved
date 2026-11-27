@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createEncodingReadTool } from "../src/tools/file-tools.js";
 import { createReadImageTool } from "../src/tools/image-tool.js";
@@ -13,13 +13,13 @@ const PNG = Buffer.from(
 );
 
 let dir: string;
-let ctx: ExtensionContext;
+let ctx: ExtensionToolContext;
 
 beforeAll(() => {
 	dir = mkdtempSync(join(tmpdir(), "read-image-"));
 	writeFileSync(join(dir, "Screenshot 2026-09-30 100840.png"), PNG);
 	writeFileSync(join(dir, "notes.txt"), "just text\n", "utf8");
-	ctx = { cwd: dir } as ExtensionContext;
+	ctx = { cwd: dir } as ExtensionToolContext;
 });
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

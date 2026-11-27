@@ -18,6 +18,15 @@ lives here as extension code. Upgrading pi is a version bump, not a merge.
 | A tool that returns the same result 15× in one run ends the run | A model that has lost the plot repeats one call until something external kills it. This used to be detected in the Visual Studio host, so the TUI had no equivalent and the model was severed mid-turn with nothing in the transcript saying why. | `tool_execution_end` counts identical results, `tool_call` returns `{ block, terminate, reason }` |
 | `--host "Visual Studio 2022"` names the host in the system prompt, `--no-project` disables every tool and prepends a German notice, and the default tool set gains `grep`/`find`/`ls` | Every product variant and a terminal session should agree on what "normal" looks like. None of this is company- or product-specific — pi-label_intern (loaded only by the one product variant that needs Label Software's own conventions) used to carry it, which meant a terminal session or any other variant got a different agent. | `pi.registerFlag`, `before_agent_start` for the prompt, `session_start` + `pi.setActiveTools` for the tools |
 
+**Default tools and pi's own tool settings (pi 1.x).** pi now has a `defaultTools` setting and
+`--tools +name,-name` modifiers. `tools.ts` works with them: its set (`read, read_image, write, edit,
+grep, find, ls, bash`) takes the place of pi's built-in default, so `defaultTools` plain names replace
+it, `+name`/`-name` (setting or `--tools`) change it, and `--exclude-tools`/`-xt` (patterns too)
+remove from it. It steps aside only for `--tools` with plain names, `--no-tools` and
+`--no-builtin-tools`. Without this, `pi -t +codemode` silently dropped grep/find/ls, because pi
+applied the modifier to its own smaller default. The setting is read with `pi.getSettings()`; pi's
+modifier helpers are not exported, so their few lines are mirrored.
+
 ## Design rule
 
 **Never reimplement a pi behaviour we only want to adjust.**
@@ -74,7 +83,7 @@ src/
   providers/scaleway.models.json  static catalog snapshot (pricing, thinking maps)
   list-providers.ts            --list-providers flag
   context.ts                   --host / --no-project system-prompt context, README fallback
-  tools.ts                     default tool set (adds grep/find/ls to pi's read/bash/edit/write)
+  tools.ts                     default tool set (adds grep/find/ls; honours defaultTools, +/-name, -xt)
 test/
   encoding.test.ts             unit tests for detection and round-tripping
   file-tools.test.ts           integration tests against pi's real tools
