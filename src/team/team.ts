@@ -41,6 +41,8 @@ const DEFAULT_WAIT_SECONDS = 600;
 const MAX_WAIT_SECONDS = 3600;
 const REPORT_LIMIT = 4000;
 const INBOX_POLL_MS = 1000;
+/** How long a sub-agent process may linger after its agent_end before it is killed. */
+const LINGER_MS = 5000;
 
 export type ChildStatus = "running" | "done" | "failed" | "stopped";
 
@@ -131,20 +133,26 @@ export function childArgs(options: {
 	if (options.model) args.push("--provider", options.model.provider, "--model", options.model.id);
 	if (options.thinking) args.push("--thinking", options.thinking);
 	if (options.readOnly) args.push("--exclude-tools", "write,edit");
-	args.push("Beginne jetzt mit deiner Aufgabe.");
+	// No prompt argument: the task arrives on stdin (spawnMember), which pi makes the first
+	// user message - so the sub-agent's transcript starts with the task itself, and a long
+	// task never meets the Windows command-line limit.
 	return args;
 }
 
-export function memberPrompt(name: string, task: string, others: Array<{ name: string; task: string }>): string {
+/** The sub-agent's first message: its task, as the lead wrote it. */
+export function memberTask(task: string): string {
+	return task.trim();
+}
+
+/** The sub-agent's system prompt addition: who it is, who else works, how to cooperate (the task is its first message). */
+export function memberPrompt(name: string, _task: string, others: Array<{ name: string; task: string }>): string {
 	const team =
 		others.length > 0
 			? others.map((o) => `- ${o.name}: ${o.task.split("\n")[0].slice(0, 160)}`).join("\n")
 			: "- (noch keine weiteren)";
 	return [
 		`Du bist der Sub-Agent "${name}" in einem Team. Leitung: "${LEAD}".`,
-		"",
-		"Deine Aufgabe:",
-		task.trim(),
+		"Deine Aufgabe ist die erste Nachricht, die du bekommst - sie kommt von der Leitung.",
 		"",
 		"Weitere Team-Mitglieder und ihre Aufgaben:",
 		team,
@@ -364,9 +372,12 @@ export function registerTeam(pi: ExtensionAPI, argv: readonly string[] = process
 			const child = spawn(process.execPath, args, {
 				cwd: ctx.cwd,
 				env: process.env,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
 			});
+			// The task as the first user message (see childArgs); closing stdin ends it.
+			child.stdin?.on("error", () => {}); // a child that died at once: its exit says why
+			child.stdin?.end(memberTask(params.task), "utf8");
 			info.pid = child.pid;
 			const entry: Running = { info, process: child, stderrTail: [] };
 			children.set(name, entry);
@@ -383,6 +394,25 @@ export function registerTeam(pi: ExtensionAPI, argv: readonly string[] = process
 					if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
 						info.lastTool = event.toolName;
 						saveChild(info);
+					}
+					// The work is over at agent_end, not at the process exit: something the process
+					// still holds open (an MCP server connection, a child of a tool) can keep it alive
+					// long after, and subagent_wait would wait for that up to its timeout.
+					// An agent_end after a failed answer may still be followed by pi's own retry;
+					// that case is left to the exit code.
+					const ended = Array.isArray(event.messages)
+						? (event.messages as Array<{ role?: string; stopReason?: string }>)
+						: [];
+					const last = [...ended].reverse().find((m) => m.role === "assistant");
+					const failed = last?.stopReason === "error" || last?.stopReason === "aborted";
+					if (event.type === "agent_end" && info.status === "running" && !failed) {
+						info.status = "done";
+						info.endedAt = new Date().toISOString();
+						saveChild(info);
+						const lingering = setTimeout(() => {
+							if (child.exitCode === null && child.pid) killTree(child.pid);
+						}, LINGER_MS);
+						lingering.unref?.();
 					}
 					const message = event.message as
 						| { role?: string; content?: unknown; usage?: { cost?: { total?: number } } }

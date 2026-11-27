@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EVERYONE, Room, waitForMessage } from "../src/team/room.js";
-import { childArgs, inheritedArgs, memberPrompt } from "../src/team/team.js";
+import { childArgs, inheritedArgs, memberPrompt, memberTask } from "../src/team/team.js";
 
 let dir: string;
 beforeEach(() => {
@@ -106,11 +106,26 @@ describe("sub-agent command line", () => {
 		expect(childArgs({ ...base, safeguards: false })).not.toContain("--unattended");
 	});
 
-	it("tells a member its task, the others and how to cooperate", () => {
+	it("tells a member who it is, the others and how to cooperate - the task itself is its first message", () => {
 		const prompt = memberPrompt("b", "Ändere Y", [{ name: "a", task: "Untersuche X" }]);
 		expect(prompt).toContain('Sub-Agent "b"');
-		expect(prompt).toContain("Ändere Y");
+		expect(prompt).not.toContain("Ändere Y");
+		expect(prompt).toContain("erste Nachricht");
 		expect(prompt).toContain("- a: Untersuche X");
 		expect(prompt).toContain("team_reply");
+		expect(memberTask("  Ändere Y\n")).toBe("Ändere Y");
+	});
+
+	it("passes no prompt argument (the task goes through stdin)", () => {
+		const args = childArgs({
+			parentArgv,
+			teamDir: "T",
+			name: "w",
+			promptFile: "p",
+			readOnly: false,
+			safeguards: false,
+		});
+		expect(args.at(-1)).toBe("p");
+		expect(args.at(-2)).toBe("--append-system-prompt");
 	});
 });
