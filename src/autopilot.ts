@@ -179,7 +179,7 @@ export function kickoffPrompt(run: AutopilotRun): string {
 		"- Sub-Agenten können parallel arbeiten (Recherche immer, Änderungen an getrennten Dateien). Sie sprechen sich über team_post/team_ask ab; " +
 			"beantworte ihre Fragen mit team_reply.",
 		`- Melde deinen Stand regelmäßig mit dem Werkzeug ${AUTOPILOT_TOOL} (status "working", eine kurze Zusammenfassung und den nächsten Schritt).`,
-		`- Ist das Ziel vollständig erreicht und geprüft, melde ${AUTOPILOT_TOOL} mit status "done".`,
+		`- Ist das Ziel vollständig erreicht und geprüft, melde ${AUTOPILOT_TOOL} mit status "done" und der Aufgabenliste im Endstand (jede Aufgabe "done", oder "failed", wenn sie nicht zu erledigen war).`,
 		`- Kommst du ohne eine Entscheidung oder Freigabe eines Menschen nicht weiter, melde status "blocked" und beschreibe genau, was gebraucht wird.`,
 		"- Aktionen, die eine Freigabe bräuchten, werden in diesem Modus abgelehnt und protokolliert. Suche einen anderen Weg, statt sie zu wiederholen.",
 		"- Stelle keine Rückfragen im Text: niemand liest sie, bevor der Lauf weitergeht.",
@@ -220,7 +220,9 @@ const updateSchema = Type.Object({
 			}),
 			{
 				description:
-					"The whole task list (replaces the previous one). Keep it current when you plan, delegate and finish.",
+					"The whole task list (replaces the previous one). Keep it current when you plan, delegate and finish. " +
+					"With status done, send it with every task's final status (done, or failed if it could not be done) - " +
+					"left out, the list keeps its last state.",
 			},
 		),
 	),
