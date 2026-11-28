@@ -6,7 +6,7 @@
  * detached runner, or a developer by hand). One writer per file, so nothing races:
  *
  *   run.json      the run's definition, written once by its creator:
- *                 { goal, maxMinutes?, maxTurns?, maxCostUsd? }
+ *                 { goal, maxMinutes?, maxTurns?, maxCostUsd?, maxParallel?, keepOpen? }
  *   control.json  written by the creator at any time: { action: "run" | "pause" | "stop" }
  *   state.json    written here only: status, turns, spend, the model's last report
  *
@@ -39,7 +39,7 @@ export const STALL_LIMIT = 3;
 /** Runs in a row ending in a provider error after which the run fails; between them it waits ERROR_BACKOFF_MS x n. */
 export const ERROR_LIMIT = 3;
 export const ERROR_BACKOFF_MS = 30_000;
-/** How often an idle (paused or blocked) run looks for a "stop" in control.json. */
+/** How often an idle (paused, blocked, or ended but kept open) run looks for a "stop" in control.json. */
 export const IDLE_POLL_MS = 2_000;
 
 export type AutopilotStatus =
@@ -63,7 +63,16 @@ export interface AutopilotRun {
 	maxCostUsd?: number;
 	/** How many sub-agents may run at once (team.ts). */
 	maxParallel?: number;
+	/**
+	 * Someone is watching (the IDE): a run that ends (done, budget, stalled, failed - not
+	 * stopped) keeps its process and waits for a message, which carries on in the same
+	 * session. Without it, a headless run exits when it ends.
+	 */
+	keepOpen?: boolean;
 }
+
+/** Ends after which a keepOpen run waits for the next message instead of exiting. */
+export const REOPENABLE_STATUSES: ReadonlySet<AutopilotStatus> = new Set(["done", "budget", "stalled", "failed"]);
 
 export interface AutopilotTask {
 	title: string;
@@ -238,6 +247,12 @@ export function registerAutopilot(
 	let headless = false;
 	let activeSince: number | undefined;
 
+	/** An end this run comes back from when someone writes (keepOpen, headless only). */
+	const reopenable = (status: AutopilotStatus) =>
+		headless && run?.keepOpen === true && REOPENABLE_STATUSES.has(status);
+	/** Idle, and a message (a steer/prompt over RPC) brings the run back. */
+	const waitsForHuman = (status: AutopilotStatus) => status === "paused" || status === "blocked" || reopenable(status);
+
 	const save = (patch: Partial<AutopilotState>) => {
 		if (!dir || !state) return;
 		state = { ...state, ...patch, updatedAt: new Date().toISOString() };
@@ -257,7 +272,7 @@ export function registerAutopilot(
 		if (idleWatch || !dir) return;
 		const watchedDir = dir;
 		idleWatch = setInterval(() => {
-			if (!state || (state.status !== "paused" && state.status !== "blocked")) {
+			if (!state || !waitsForHuman(state.status)) {
 				stopIdleWatch();
 				return;
 			}
@@ -308,7 +323,9 @@ export function registerAutopilot(
 				params.status === "working"
 					? "Stand gespeichert."
 					: params.status === "done"
-						? "Als erledigt gemeldet. Der Lauf endet nach dieser Antwort."
+						? run?.keepOpen
+							? "Als erledigt gemeldet. Der Lauf hält nach dieser Antwort an, bis der Entwickler wieder schreibt."
+							: "Als erledigt gemeldet. Der Lauf endet nach dieser Antwort."
 						: "Als blockiert gemeldet. Der Lauf wartet nach dieser Antwort auf einen Menschen.";
 			return { content: [{ type: "text", text }], details: { status: params.status } };
 		},
@@ -394,11 +411,13 @@ export function registerAutopilot(
 		);
 	});
 
-	// A human (the IDE) prompting a paused or blocked run resumes it.
+	// A human (the IDE) prompting a paused or blocked run resumes it - or an ended one kept
+	// open for that: the message is the next task, the counters that ended it start over.
 	pi.on("agent_start", async () => {
 		if (!state) return;
 		toolCallsThisRun = 0;
-		if (state.status === "paused" || state.status === "blocked") save({ status: "running", reason: undefined });
+		if (reopenable(state.status)) save({ status: "running", reason: undefined, idleRuns: 0, errorRuns: 0 });
+		else if (state.status === "paused" || state.status === "blocked") save({ status: "running", reason: undefined });
 		markActive(true);
 	});
 
@@ -418,7 +437,8 @@ export function registerAutopilot(
 		const finish = (status: AutopilotStatus, reason?: string) => {
 			markActive(false);
 			save({ status, reason });
-			if (FINAL_STATUSES.has(status)) {
+			if (reopenable(status)) watchWhileIdle(ctx);
+			else if (FINAL_STATUSES.has(status)) {
 				if (headless) ctx.shutdown();
 				else ctx.ui.notify(`Autopilot beendet: ${status}${reason ? ` (${reason})` : ""}`, "info");
 			} else watchWhileIdle(ctx);

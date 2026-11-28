@@ -154,6 +154,42 @@ describe("autopilot", () => {
 		expect(h.state().status).toBe("running");
 	});
 
+	it("keeps a keepOpen run waiting after done; the next message carries on, stop ends it", async () => {
+		writeFileSync(join(dir, "run.json"), JSON.stringify({ goal: "Fix the build", keepOpen: true }));
+		const h = harness();
+		await h.emit("session_start");
+		await h.emit("agent_start");
+		expect(await h.report("done", "built")).toMatchObject({
+			content: [{ text: expect.stringContaining("bis der Entwickler") }],
+		});
+		expect(await h.settle()).toBeUndefined();
+		expect(h.state().status).toBe("done");
+		expect(h.shutdown).not.toHaveBeenCalled();
+
+		// The developer writes: same session, running again, and it continues as before.
+		await h.emit("agent_start");
+		expect(h.state().status).toBe("running");
+		await h.emit("tool_execution_end", { toolName: "bash" });
+		expect((await h.settle())?.continue).toBe(true);
+
+		// Ended again and stopped while idle: now the process goes.
+		await h.report("done", "built again");
+		await h.settle();
+		writeFileSync(join(dir, "control.json"), JSON.stringify({ action: "stop" }));
+		await vi.waitFor(() => expect(h.shutdown).toHaveBeenCalled(), { timeout: 5_000 });
+		expect(h.state().status).toBe("stopped");
+	});
+
+	it("does not reopen a stopped keepOpen run", async () => {
+		writeFileSync(join(dir, "run.json"), JSON.stringify({ goal: "Fix the build", keepOpen: true }));
+		const h = harness();
+		await h.emit("session_start");
+		writeFileSync(join(dir, "control.json"), JSON.stringify({ action: "stop" }));
+		await h.settle();
+		expect(h.state().status).toBe("stopped");
+		expect(h.shutdown).toHaveBeenCalled();
+	});
+
 	it(`calls a run stalled after ${STALL_LIMIT} runs without a tool call`, async () => {
 		const h = harness();
 		await h.emit("session_start");

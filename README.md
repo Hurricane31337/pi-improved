@@ -48,7 +48,9 @@ is used up, `STALL_LIMIT` (3) completed runs in a row made no tool call (`stalle
 appended entry, and pi re-validates afterwards itself. Paused and blocked runs stay up and poll
 `control.json` for a stop; a prompt resumes them. `session_start` kicks a fresh run off with
 the goal, resumes a running one after a restart ("neu gestartet" + the last report), and shuts
-a finished one down again.
+a finished one down again. A run whose `run.json` says `keepOpen` (the IDE's runs: someone is
+watching) does not exit at done, budget, stalled or failed: it waits like a blocked run, and the
+next prompt carries on in the same session with fresh stall/error counters. Only a stop ends it.
 
 Permissions are not the autopilot's business: an autopilot run is started with pi-safeguards'
 `--unattended`, so an "ask" is refused and logged rather than waiting on a dialog. The
